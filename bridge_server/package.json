@@ -1,0 +1,12 @@
+{
+  "name": "openclaw-bridge-mock",
+  "version": "1.0.0",
+  "description": "Mock server to simulate OpenClaw channel for voice client testing",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.16.0"
+  }
+}

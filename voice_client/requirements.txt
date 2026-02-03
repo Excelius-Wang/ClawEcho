@@ -1,0 +1,10 @@
+websockets
+numpy
+webrtcvad
+requests
+sounddevice
+pydub
+funasr
+modelscope
+torch
+torchaudio
