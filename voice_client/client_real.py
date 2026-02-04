@@ -17,7 +17,13 @@ SERVER_URI = "ws://localhost:8765"
 SAMPLE_RATE = 16000
 FRAME_DURATION = 30  # ms
 FRAME_SIZE = int(SAMPLE_RATE * FRAME_DURATION / 1000)
-VAD_MODE = 3  # 0-3, 3 是最激进的非语音过滤模式
+# VAD_MODE: 0 (Normal) - 3 (Aggressive). 
+# 如果环境噪音较大导致频繁触发，可以尝试降低模式（如 1 或 0），或者使用 3 但增加静音阈值。
+# 实际上，如果误触频繁（把噪音当人声），应该保持 3 但增加触发所需的连续帧数，或者增加静音时长。
+# 如果想降低灵敏度（更难触发），保持 3 是对的（过滤更严格），但这里用户说“太频繁”，
+# 可能是因为噪音被误判，或者 VAD 对微弱声音太敏感。
+# 让我们稍微降低一下 VAD 的激进程度，同时在逻辑层增加“最小语音长度”的过滤。
+VAD_MODE = 3 
 
 class JarvisClient:
     def __init__(self):
@@ -59,6 +65,12 @@ class JarvisClient:
         silence_frames = 0
         triggered = False
         
+        # 新增：触发所需的最小连续语音帧数（防抖动）
+        # 30ms * 5 = 150ms 的持续人声才算开始
+        MIN_TRIGGER_FRAMES = 5
+        # 临时缓冲区，用于存放尚未确认为语音的帧
+        ring_buffer = [] 
+        
         while not self.stop_event.is_set():
             try:
                 # 获取原始音频数据 (numpy 数组)
@@ -70,26 +82,43 @@ class JarvisClient:
                 
                 is_speech = self.vad.is_speech(pcm_data, SAMPLE_RATE)
 
-                if triggered:
+                if not triggered:
+                    if is_speech:
+                        ring_buffer.append(pcm_data)
+                        if len(ring_buffer) >= MIN_TRIGGER_FRAMES:
+                            print("[VAD] 检测到语音！正在打断...")
+                            triggered = True
+                            # 将缓冲区的内容全部移入语音帧
+                            speech_frames.extend(ring_buffer)
+                            ring_buffer = []
+                            self.interrupt_playback()
+                    else:
+                        # 如果出现非语音，清空防抖动缓冲区
+                        # (也可以选择保留一部分作为上下文，这里简单处理)
+                        ring_buffer = []
+                else:
+                    # 已经处于触发状态
                     speech_frames.append(pcm_data)
                     if not is_speech:
                         silence_frames += 1
                     else:
                         silence_frames = 0
                     
-                    # 语音结束检测 (例如：500ms 的静音)
-                    if silence_frames > (500 / FRAME_DURATION):
+                    # 语音结束检测 (例如：500ms -> 改为 800ms 的静音，避免说话停顿被切断)
+                    if silence_frames > (800 / FRAME_DURATION):
                         print("[VAD] 检测到语音结束。")
                         triggered = False
-                        self.handle_speech_segment(b''.join(speech_frames))
+                        
+                        # 过滤掉太短的语音片段（比如只有 0.5秒的噪音）
+                        # 30ms * 20 = 600ms
+                        if len(speech_frames) > 20:
+                            self.handle_speech_segment(b''.join(speech_frames))
+                        else:
+                            print("[VAD] 忽略过短的音频片段")
+                            
                         speech_frames = []
                         silence_frames = 0
-                else:
-                    if is_speech:
-                        print("[VAD] 检测到语音！正在打断...")
-                        triggered = True
-                        speech_frames.append(pcm_data)
-                        self.interrupt_playback()
+                        ring_buffer = []
             
             except queue.Empty:
                 continue
@@ -125,12 +154,17 @@ class JarvisClient:
             
             if res and len(res) > 0:
                 text = res[0].get('text', '')
+                # 过滤掉空文本或极短的误识别
+                if len(text.strip()) < 2:
+                    print(f"[STT] 忽略过短识别结果: {text}")
+                    return
+
                 print(f"[用户] {text}")
                 
                 if text and self.websocket:
                     asyncio.run_coroutine_threadsafe(
                         self.websocket.send(json.dumps({
-                            "type": "text_input",
+                            "type": "openclaw_message_send", # 修正为新协议
                             "text": text
                         })),
                         self.loop
